@@ -7,6 +7,7 @@ import logging
 import base64
 import copy
 import json
+import os
 import time
 import re
 from typing import Optional, Any
@@ -91,7 +92,14 @@ class AgentManager:
         base_dir = self.config_file.parent
 
         def resolve_placeholder(file_expr: str) -> str:
-            candidate = Path(file_expr.strip())
+            expr = file_expr.strip()
+            if expr.startswith("env:"):
+                var_name = expr[4:].strip()
+                value = os.environ.get(var_name, "")
+                if not value:
+                    self.logger.warning("Env var placeholder {{env:%s}} is not set", var_name)
+                return value
+            candidate = Path(expr)
             if not candidate.is_absolute():
                 candidate = base_dir / candidate
             try:
@@ -245,53 +253,56 @@ class AgentManager:
         parameters["data_channel"] = "datastream"
         props["parameters"] = parameters
 
-        llm = props.get("llm", {})
-        if isinstance(llm, dict):
-            # Local helper field only; never send to ConvoAI API.
-            llm.pop("system_prompt_file", None)
+        mllm_enabled = isinstance(props.get("advanced_features"), dict) and props["advanced_features"].get("enable_mllm")
 
-            # greeting_configs.mode must be valid if present.
-            greeting_cfg = llm.get("greeting_configs")
-            if isinstance(greeting_cfg, dict):
-                mode = greeting_cfg.get("mode")
-                allowed = {"single_every", "single_first"}
-                if not isinstance(mode, str) or not mode.strip() or mode not in allowed:
-                    greeting_cfg.pop("mode", None)
-                if not greeting_cfg:
+        if not mllm_enabled:
+            llm = props.get("llm", {})
+            if isinstance(llm, dict):
+                # Local helper field only; never send to ConvoAI API.
+                llm.pop("system_prompt_file", None)
+
+                # greeting_configs.mode must be valid if present.
+                greeting_cfg = llm.get("greeting_configs")
+                if isinstance(greeting_cfg, dict):
+                    mode = greeting_cfg.get("mode")
+                    allowed = {"single_every", "single_first"}
+                    if not isinstance(mode, str) or not mode.strip() or mode not in allowed:
+                        greeting_cfg.pop("mode", None)
+                    if not greeting_cfg:
+                        llm.pop("greeting_configs", None)
+                elif greeting_cfg is not None:
                     llm.pop("greeting_configs", None)
-            elif greeting_cfg is not None:
-                llm.pop("greeting_configs", None)
 
-            # ConvoAI expects a list.
-            if "predefined_tools" in llm:
-                tools = llm.get("predefined_tools")
-                if isinstance(tools, str):
-                    tools_list = [t.strip() for t in tools.split(",") if t.strip()]
-                elif tools is None:
-                    tools_list = []
-                elif not isinstance(tools, list):
-                    tools_list = [str(tools)]
+                # ConvoAI expects a list.
+                if "predefined_tools" in llm:
+                    tools = llm.get("predefined_tools")
+                    if isinstance(tools, str):
+                        tools_list = [t.strip() for t in tools.split(",") if t.strip()]
+                    elif tools is None:
+                        tools_list = []
+                    elif not isinstance(tools, list):
+                        tools_list = [str(tools)]
+                    else:
+                        tools_list = [str(t).strip() for t in tools if str(t).strip()]
                 else:
-                    tools_list = [str(t).strip() for t in tools if str(t).strip()]
-            else:
-                tools_list = []
+                    tools_list = []
 
-            # Keep only ConvoAI-supported bridge tool.
-            filtered_out = [t for t in tools_list if t != "_publish_message"]
-            if filtered_out:
-                self.logger.info(
-                    "Ignoring non-ConvoAI predefined_tools entries: %s. "
-                    "Local actions are dispatched via _publish_message content.",
-                    filtered_out,
+                # Keep only ConvoAI-supported bridge tool.
+                filtered_out = [t for t in tools_list if t != "_publish_message"]
+                if filtered_out:
+                    self.logger.info(
+                        "Ignoring non-ConvoAI predefined_tools entries: %s. "
+                        "Local actions are dispatched via _publish_message content.",
+                        filtered_out,
+                    )
+                llm["predefined_tools"] = ["_publish_message"]
+
+                # Normalize system message schemas (Gemini-like `parts` -> `content`).
+                llm["system_messages"] = self._normalize_system_messages(
+                    llm.get("system_messages", [])
                 )
-            llm["predefined_tools"] = ["_publish_message"]
 
-            # Normalize system message schemas (Gemini-like `parts` -> `content`).
-            llm["system_messages"] = self._normalize_system_messages(
-                llm.get("system_messages", [])
-            )
-
-            props["llm"] = llm
+                props["llm"] = llm
 
         normalized["properties"] = props
         return normalized
@@ -528,6 +539,8 @@ class AgentManager:
             props = safe["properties"]
             if "llm" in props and "api_key" in props["llm"]:
                 props["llm"]["api_key"] = "***MASKED***"
+            if "mllm" in props and "api_key" in props["mllm"]:
+                props["mllm"]["api_key"] = "***MASKED***"
             if "asr" in props and "params" in props["asr"] and "api_key" in props["asr"]["params"]:
                 props["asr"]["params"]["api_key"] = "***MASKED***"
             if "tts" in props and "params" in props["tts"] and "key" in props["tts"]["params"]:

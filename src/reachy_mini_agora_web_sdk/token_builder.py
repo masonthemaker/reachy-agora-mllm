@@ -76,14 +76,13 @@ class TokenGenerator:
             current_timestamp = int(time.time())
             privilege_expired_ts = current_timestamp + expire_time
 
-            # Build token using the correct method name
-            token = RtcTokenBuilder().buildTokenWithUid(
+            token = RtcTokenBuilder.buildTokenWithUid(
                 self.app_id,
                 self.app_certificate,
                 channel_name,
                 uid,
                 role,
-                privilege_expired_ts
+                privilege_expired_ts,
             )
 
             self.logger.info(

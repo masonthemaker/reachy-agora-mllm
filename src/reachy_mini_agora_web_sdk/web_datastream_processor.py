@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import base64
+import hashlib
 import logging
+import time
 from typing import Any, Protocol
 
 from reachy_mini_agora_web_sdk.tools.core_tools import dispatch_tool_call
@@ -21,11 +23,23 @@ class MotionBridgeLike(Protocol):
     def get_tool_deps(self) -> Any | None: ...
 
 
+_DEDUP_WINDOW_S: dict[str, float] = {
+    "dance": 25.0,
+    "stop_dance": 5.0,
+    "play_emotion": 4.0,
+    "stop_emotion": 4.0,
+    "move_head": 3.0,
+    "head_tracking": 5.0,
+}
+_DEDUP_WINDOW_DEFAULT_S = 5.0
+
+
 class WebDatastreamProcessor:
     """Decode packed datastream and dispatch local actions."""
 
     def __init__(self, bridge: MotionBridgeLike) -> None:
         self._bridge = bridge
+        self._last_dispatch: dict[str, float] = {}
 
     def _decode_packed_datastream_text(self, text: str) -> dict[str, Any] | None:
         raw = str(text or "").strip()
@@ -100,11 +114,34 @@ class WebDatastreamProcessor:
 
         return None, {}
 
+    def _dedup_key(self, tool_name: str, tool_args: dict[str, Any]) -> str:
+        args_hash = hashlib.md5(
+            json.dumps(tool_args, sort_keys=True).encode()
+        ).hexdigest()[:8]
+        return f"{tool_name}:{args_hash}"
+
+    def _is_duplicate(self, tool_name: str, tool_args: dict[str, Any]) -> bool:
+        key = self._dedup_key(tool_name, tool_args)
+        window = _DEDUP_WINDOW_S.get(tool_name, _DEDUP_WINDOW_DEFAULT_S)
+        last = self._last_dispatch.get(key)
+        if last is not None and (time.monotonic() - last) < window:
+            return True
+        self._last_dispatch[key] = time.monotonic()
+        return False
+
     async def _dispatch_action_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         action_type = str(payload.get("action_type", "")).strip()
         tool_name, tool_args = self._map_action_to_tool(action_type, payload)
         if tool_name is None:
             return {"ok": False, "error": f"unsupported action_type: {action_type}"}
+
+        if self._is_duplicate(tool_name, tool_args):
+            logger.info(
+                "WEB_TOOL_TRACE skipping duplicate tool=%s args=%s (within dedup window)",
+                tool_name,
+                json.dumps(tool_args, ensure_ascii=False),
+            )
+            return {"ok": True, "skipped": True, "reason": "duplicate"}
 
         deps = self._bridge.get_tool_deps()
         if deps is None:
