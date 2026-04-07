@@ -11,6 +11,7 @@ from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import Field, BaseModel, ConfigDict
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -59,10 +60,21 @@ def create_web_rtc_app() -> FastAPI:
     """Create FastAPI app that serves static WebRTC UI + Agora session config."""
     app_root = Path(__file__).resolve().parents[2]
     static_root = app_root / "static" / "web_rtc"
+    prompt_path = app_root / "prompt.txt"
     if not static_root.exists():
         raise FileNotFoundError(f"Static directory not found: {static_root}")
 
     app = FastAPI(title="Reachy Mini Agora WebRTC Server")
+
+    # Allow Next.js dev server (and any localhost port) to call the API directly.
+    frontend_origin = str(os.getenv("FRONTEND_URL", "http://localhost:3001")).strip()
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[frontend_origin, "http://localhost:3000", "http://localhost:3001"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
     app.mount("/static", StaticFiles(directory=str(static_root)), name="static")
 
     @app.get("/api/agora/session")
@@ -107,6 +119,24 @@ def create_web_rtc_app() -> FastAPI:
         )
         return await _datastream_processor.process(payload.text, payload.json_data)
 
+    @app.get("/api/config/prompt")
+    def get_prompt() -> dict[str, str]:
+        try:
+            return {"content": prompt_path.read_text(encoding="utf-8")}
+        except FileNotFoundError:
+            return {"content": ""}
+
+    class PromptPayload(BaseModel):
+        content: str
+
+    @app.post("/api/config/prompt")
+    def save_prompt(payload: PromptPayload) -> dict[str, Any]:
+        try:
+            prompt_path.write_text(payload.content, encoding="utf-8")
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     @app.on_event("shutdown")
     def on_shutdown() -> None:
         _session_service.shutdown()
@@ -120,18 +150,19 @@ def run_web_rtc_server() -> None:
     host = str(os.getenv("AGORA_WEB_SERVER_HOST", "0.0.0.0")).strip() or "0.0.0.0"
     port = int(str(os.getenv("AGORA_WEB_SERVER_PORT", "8780")).strip() or "8780")
     auto_open_browser = str(os.getenv("AGORA_AUTO_OPEN_BROWSER", "true")).strip().lower() in {"1", "true", "yes", "on"}
-    url = f"http://localhost:{port}"
+    # Open the Next.js frontend if FRONTEND_URL is set, otherwise fall back to this server.
+    frontend_url = str(os.getenv("FRONTEND_URL", "")).strip() or f"http://localhost:{port}"
 
     if auto_open_browser:
         def _open_browser() -> None:
             try:
-                opened = webbrowser.open(url, new=1, autoraise=True)
+                opened = webbrowser.open(frontend_url, new=1, autoraise=True)
                 if opened:
-                    logger.info("Opened browser: %s", url)
+                    logger.info("Opened browser: %s", frontend_url)
                 else:
-                    logger.warning("Browser did not auto-open. Open manually: %s", url)
+                    logger.warning("Browser did not auto-open. Open manually: %s", frontend_url)
             except Exception as exc:
-                logger.warning("Failed to auto-open browser: %s. URL: %s", exc, url)
+                logger.warning("Failed to auto-open browser: %s. URL: %s", exc, frontend_url)
 
         threading.Timer(1.0, _open_browser).start()
 
